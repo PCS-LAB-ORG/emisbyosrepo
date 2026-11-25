@@ -1,0 +1,170 @@
+commonfields:
+  id: ByobAzureDefender
+  version: -1
+name: ByobAzureDefender
+display: BYOS Azure Defender (Long Running)
+category: Vulnerability Management
+description: Pushes Microsoft Defender for Cloud (MDVM) vulnerability findings from Azure to Cortex via the Bring Your Own Scanner (BYOS) API, from a long-running XSIAM container.
+sectionorder:
+- Connect
+- Collect
+configuration:
+- display: Azure authentication method
+  name: auth_method
+  type: 15
+  options:
+  - Managed Identity
+  - Client Secret
+  defaultvalue: Managed Identity
+  section: Connect
+  required: true
+  additionalinfo: Managed Identity uses the identity of the Azure VM hosting the XSIAM engine, and requires running this instance on that engine. Client Secret uses an Entra ID app registration.
+- display: Managed identity client ID (user-assigned identity only)
+  name: managed_identity_client_id
+  type: 0
+  section: Connect
+  required: false
+  additionalinfo: Managed Identity only. Leave blank to use the engine VM's system-assigned identity. For a user-assigned identity, enter its client ID.
+- display: Azure Tenant ID
+  name: tenant_id
+  type: 0
+  section: Connect
+  required: false
+  additionalinfo: Client Secret only. Directory (tenant) ID of the Entra ID app registration.
+- display: Azure Client ID
+  displaypassword: Azure Client Secret
+  name: azure_credentials
+  type: 9
+  section: Connect
+  required: false
+  additionalinfo: Client Secret only. Application (client) ID and client secret of an app registration that has the Security Reader role on the subscriptions or management group being scanned.
+- display: Azure Management Group ID
+  name: management_group_id
+  type: 0
+  section: Collect
+  required: false
+  additionalinfo: Scan every subscription under this management group. Takes precedence over Subscription IDs.
+- display: Azure Subscription IDs or names
+  name: subscription_ids
+  type: 0
+  section: Collect
+  required: false
+  additionalinfo: Comma-separated subscription GUIDs or display names. Used when no management group is set.
+- display: Cortex API URL
+  name: cortex_url
+  type: 0
+  section: Connect
+  required: true
+  additionalinfo: API URL from Settings > Configurations > API Keys, e.g. api-tenant.xdr.us.paloaltonetworks.com
+- display: Cortex API Key ID
+  displaypassword: Cortex API Key
+  name: cortex_credentials
+  type: 9
+  section: Connect
+  required: true
+  additionalinfo: Standard API key with the Vulnerability Management permission. Put the numeric key ID in the first field and the key in the second.
+- display: Sync interval (hours)
+  name: sync_interval_hours
+  type: 0
+  defaultvalue: '6'
+  section: Collect
+  required: false
+  additionalinfo: How often the long-running container collects and pushes findings. Minimum 0.25.
+- display: Include assets with no findings in the last 30 days
+  name: clamp_old_findings
+  type: 8
+  defaultvalue: 'false'
+  section: Collect
+  advanced: true
+  required: false
+  additionalinfo: When enabled, stale assets are pushed with last_seen clamped to import time and tagged over30day:true, instead of being dropped.
+- display: Detailed logging
+  name: detailed_logging
+  type: 8
+  defaultvalue: 'false'
+  section: Collect
+  advanced: true
+  required: false
+  additionalinfo: Writes every Azure and Cortex request to the server log, including status codes, timings, Cortex response bodies and the start of each batch. The API key is redacted. Turn this off once the issue is found, because batch previews include asset names and CVEs.
+- display: Long running instance
+  name: longRunning
+  type: 8
+  defaultvalue: 'true'
+  section: Collect
+  required: false
+  additionalinfo: Must stay enabled. The scheduled Azure-to-Cortex sync runs inside the long-running container.
+- display: Use system proxy settings
+  name: proxy
+  type: 8
+  section: Connect
+  advanced: true
+  required: false
+script:
+  script: '-'
+  type: python
+  subtype: python3
+  dockerimage: demisto/python3:3.12.16.15110613
+  longRunning: true
+  longRunningPort: false
+  isfetch: false
+  runonce: false
+  commands:
+  - name: byob-azure-sync
+    description: Runs one Azure Defender to Cortex BYOS sync now, outside the long-running schedule. Can take several minutes on large tenants.
+    arguments:
+    - name: dry_run
+      description: Collect and normalize findings but do not push them to Cortex.
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+      defaultValue: 'false'
+    outputs:
+    - contextPath: ByobAzureDefender.Sync.status
+      description: success or dry_run.
+      type: String
+    - contextPath: ByobAzureDefender.Sync.findings
+      description: Number of CVE findings collected from Azure.
+      type: Number
+    - contextPath: ByobAzureDefender.Sync.assets
+      description: Number of assets sent (or that would be sent) to Cortex.
+      type: Number
+    - contextPath: ByobAzureDefender.Sync.vulnerabilities
+      description: Number of vulnerabilities sent (or that would be sent) to Cortex.
+      type: Number
+    - contextPath: ByobAzureDefender.Sync.batches
+      description: Number of BYOS batches.
+      type: Number
+    - contextPath: ByobAzureDefender.Sync.started_at
+      description: Sync start time (UTC).
+      type: Date
+    - contextPath: ByobAzureDefender.Sync.finished_at
+      description: Sync end time (UTC).
+      type: Date
+    - contextPath: ByobAzureDefender.Sync.jobs.job_id
+      description: Cortex BYOS job ID.
+      type: String
+    - contextPath: ByobAzureDefender.Sync.jobs.status
+      description: Cortex BYOS job status.
+      type: String
+  - name: byob-azure-status
+    description: Shows the outcome of the most recent sync and when the next scheduled sync is due.
+    arguments: []
+    outputs:
+    - contextPath: ByobAzureDefender.Status.last_status
+      description: success, error, or never_run.
+      type: String
+    - contextPath: ByobAzureDefender.Status.last_success
+      description: Time of the last successful sync (UTC).
+      type: Date
+    - contextPath: ByobAzureDefender.Status.last_error
+      description: Error from the last failed sync, if any.
+      type: String
+    - contextPath: ByobAzureDefender.Status.next_run_in_minutes
+      description: Minutes until the next scheduled sync.
+      type: Number
+marketplaces:
+- marketplacev2
+fromversion: 6.10.0
+tests:
+- No tests

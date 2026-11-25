@@ -261,6 +261,7 @@ Global resources (destroyed last — shared across all regions):
   - [Other modes](#other-modes)
   - [Batch push flag reference](#batch-push-flag-reference)
   - [Error handling behaviour](#error-handling-behaviour)
+- [Cortex XSIAM long-running integration (Azure)](#cortex-xsiam-long-running-integration-azure)
 
 ---
 
@@ -1099,3 +1100,101 @@ Cortex credentials can also be supplied via `CORTEX_SECRET_NAME` (AWS Secrets Ma
 | Any other network or HTTP error | Stops. Remaining files stay on disk. Re-run to resume. |
 | Batch file unreadable / corrupt | Logs the error, skips that file, continues with the rest. |
 | All batches pushed successfully | Batch files and `.byob-batches/` directory are deleted automatically. |
+
+---
+
+## Cortex XSIAM long-running integration (Azure)
+
+This runs the Azure pipeline (Defender for Cloud → BYOS API) inside a **Cortex XSIAM long-running integration container**, so you don't need the Azure Function, Key Vault or Event Grid. It supports Azure only. It uses the same `byob_core` collector parser, normalizer and Cortex client as the Azure Function, so findings come out identical.
+
+```
+Azure Resource Graph (REST; engine VM managed identity, or app registration)
+   → byob_core azure_defender._parse  →  normalizer.normalize  →  cortex_client.submit_all
+                      (all inside the XSIAM long-running container)
+```
+
+### Build the import file
+
+```bash
+pip install -e ".[dev]"            # first time only (provides PyYAML)
+python3 scripts/build_xsiam_integration.py
+# → dist/integration-ByobAzureDefender.yml
+```
+
+The output is a single unified integration YML (metadata + code). Rebuild it whenever `byob_core` or `xsiam/ByobAzureDefender/` changes.
+
+| Source | Purpose |
+|---|---|
+| `xsiam/ByobAzureDefender/ByobAzureDefender.py` | Integration code: Azure REST client, long-running loop, commands |
+| `xsiam/ByobAzureDefender/ByobAzureDefender.yml` | Parameters, commands, docker image, `longRunning: true` |
+| `xsiam/ByobAzureDefender/ByobAzureDefender_description.md` | Help text shown in the instance settings |
+| `xsiam/ByobAzureDefender/tenacity_shim.py` | Stand-in for `tenacity` (not in the stock image) |
+| `scripts/build_xsiam_integration.py` | Embeds `byob_core` + shim and writes the unified YML |
+
+The stock `demisto/python3` image has `requests` but no Azure SDK, `tenacity` or `byob_core`. The build therefore embeds each needed `byob_core` module as its own module object, registered in `sys.modules` at startup, so none of their globals land in CommonServerPython's namespace. The integration calls Azure over REST instead of through the SDK. You don't need a custom Docker image.
+
+### Azure prerequisites
+
+The integration signs in to Azure in one of two ways. Both need the **Security Reader** role on each subscription to scan, or on a management group. This is the same role the Azure Function's managed identity gets in `terraform/azure/keyvault.tf`. Granting a role needs **Owner** or **User Access Administrator** rights at that scope.
+
+**Managed Identity (default, no app registration).** Use this when the integration runs on an XSIAM engine hosted on an Azure VM.
+
+1. Azure portal → the engine VM → **Security → Identity** → **System assigned** → **On** → Save. Or attach a user-assigned identity under **User assigned**.
+2. Grant that identity **Security Reader**:
+
+   ```bash
+   # system-assigned: the VM's principal ID
+   PRINCIPAL_ID=$(az vm show -g <engine-rg> -n <engine-vm> --query identity.principalId -o tsv)
+   az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+     --role "Security Reader" --scope /subscriptions/<subscription-id>
+   # or: --scope /providers/Microsoft.Management/managementGroups/<mg-id>
+   ```
+
+3. In the instance settings, set **Run on** to that engine. The token comes from the VM's Instance Metadata Service at `169.254.169.254`, which only exists inside an Azure VM. Managed Identity therefore can't work in the XSIAM cloud tenant without an engine. Requests to `169.254.169.254` always skip the proxy, even with **Use system proxy settings** enabled.
+
+**Client Secret.** Use this when you have an Entra ID app registration: create a client secret and give the app **Security Reader**.
+
+### Import and configure in XSIAM
+
+1. **Settings → Configurations → Data Collection → Automation & Feed Integrations → Upload** (upload icon) → choose `dist/integration-ByobAzureDefender.yml`.
+2. Search for **BYOS Azure Defender (Long Running)** → **Add instance**:
+
+| Parameter | Value |
+|---|---|
+| Run on | **The Azure-hosted engine** (required for Managed Identity) |
+| Azure authentication method | `Managed Identity` (default) or `Client Secret` |
+| Managed identity client ID | Managed Identity only: blank for system-assigned, otherwise the user-assigned identity's client ID |
+| Azure Tenant ID | Client Secret only: directory (tenant) ID |
+| Azure Client ID / Secret | Client Secret only: app registration client ID and secret |
+| Azure Management Group ID | *or* leave blank and use Subscription IDs |
+| Azure Subscription IDs or names | Comma-separated GUIDs or display names |
+| Cortex API URL | e.g. `api-tenant.xdr.us.paloaltonetworks.com` |
+| Cortex API Key ID / API Key | Standard key with **Vulnerability Management** permission |
+| Sync interval (hours) | Default `6` (minimum `0.25`) |
+| Include assets with no findings in the last 30 days | Same as `--clamp-old` |
+| Detailed logging | Off by default. Logs every Azure and Cortex request, Cortex's response bodies and the start of each batch (API key redacted) |
+| Long running instance | **Leave enabled** |
+
+3. Click **Test**. It requests an Azure token, runs a one-row Resource Graph query, and makes a no-op Cortex call to confirm the API key is accepted. Nothing is pushed. If it can't reach `169.254.169.254`, the instance isn't running on an Azure-hosted engine. A 403 means the identity doesn't have **Security Reader** yet. New role assignments can take a few minutes to take effect.
+4. **Save & exit**. The container starts and runs its first sync straight away.
+
+### Operation
+
+| Command | What it does |
+|---|---|
+| `!byob-azure-sync dry_run=true` | Collects and normalizes, shows counts, pushes nothing |
+| `!byob-azure-sync` | Runs a full sync now |
+| `!byob-azure-status` | Last result, last error, minutes until the next sync |
+
+- The schedule is anchored on the **last successful sync**, which is saved in the instance's integration context. Restarting the container doesn't trigger an immediate re-push.
+- A failed sync is retried after 15 minutes. Each result appears in the instance's health status (red when it fails).
+- `byob_core` log lines are forwarded to the server log with the prefix `ByobAzureDefender`.
+- The Azure Function's real-time Event Grid trigger has no equivalent here; findings arrive on the sync interval.
+
+### Testing
+
+```bash
+pytest tests/test_xsiam_integration.py tests/test_xsiam_build.py
+```
+
+`scripts/xsiam_container_smoke_check.py` runs the built YML against the **real** CommonServerPython inside the `demisto/python3` image (or a clean Python 3.12 venv). See the docstring for the exact commands.

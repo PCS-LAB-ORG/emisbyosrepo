@@ -8,10 +8,18 @@ import re
 import time
 import uuid
 
-from azure.identity import DefaultAzureCredential
-from azure.mgmt.resourcegraph import ResourceGraphClient
-from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
-from azure.mgmt.subscription import SubscriptionClient
+try:
+    from azure.identity import DefaultAzureCredential
+    from azure.mgmt.resourcegraph import ResourceGraphClient
+    from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
+    from azure.mgmt.subscription import SubscriptionClient
+except ImportError:  # pragma: no cover - only hit inside the XSIAM bundle
+    # The XSIAM integration (xsiam/ByobAzureDefender) embeds this module in a
+    # container without the Azure SDK. It queries Resource Graph over REST and
+    # uses only the SDK-free parsing helpers (_parse, _BASE_QUERY, ...), so
+    # collect() is the only thing that needs these names.
+    DefaultAzureCredential = ResourceGraphClient = None
+    QueryRequest = QueryRequestOptions = SubscriptionClient = None
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from byob_core.models import RawFinding
