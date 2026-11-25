@@ -144,4 +144,38 @@ except SystemExit:
     pass
 check(errors and "not implemented" in str(errors[0].get("Contents", "")), "unknown command returns a clean error")
 
+# XSIAM can reuse one Python process for several commands. Loggers are process-wide, so a log
+# handler from an earlier run outlives that run's globals. Run the script again in fresh globals,
+# with detailed logging on, after clearing the old globals the way a finished run's are discarded.
+code = compile(csp_source + "\n" + unified["script"]["script"], "integration", "exec")
+import logging  # noqa: E402
+
+
+class ByobDemistoLogHandler(logging.Handler):
+    """Stands in for a handler left by the previous build: same class name, no marker, broken emit()."""
+
+    def emit(self, record):
+        raise NameError("name 'logging' is not defined")
+
+
+logging.getLogger("byob_core").addHandler(ByobDemistoLogHandler())
+demisto.params = lambda: {**params, "detailed_logging": True}
+demisto.command = lambda: "byob-azure-status"
+reused = []
+demisto.results = reused.append
+for run in (1, 2, 3):
+    run_globals = {"__name__": "__main__"}
+    try:
+        exec(code, run_globals)
+    except SystemExit:
+        pass
+    run_globals.clear()
+
+handlers = logging.getLogger("byob_core").handlers
+bridges = [h for h in handlers if getattr(h, "_byob_demisto_bridge", False)]
+check(len(reused) == 3 and all(r.get("Type") != 4 for r in reused),
+      "three commands in a process reused after the old build all succeed (no 'name logging is not defined')")
+check(len(bridges) == 1 and len(handlers) == 1,
+      "the old build's handler is removed and only one handler stays attached")
+
 print("\nAll container smoke checks passed.")

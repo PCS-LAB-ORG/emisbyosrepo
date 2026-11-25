@@ -81,39 +81,64 @@ BYOB_LOG = logging.getLogger("byob_core.xsiam")
 """ LOGGING """
 
 
+# Marks our handlers on the process-wide "byob_core" logger, so a later run can find them by attribute.
+# isinstance() can't be used: every run of the script defines a new ByobDemistoLogHandler class.
+LOG_BRIDGE_MARKER = "_byob_demisto_bridge"
+LOG_BRIDGE_CLASS_NAME = "ByobDemistoLogHandler"
+
+
+def _is_log_bridge(handler) -> bool:
+    """True for a handler added by any run of this integration, including builds without the marker."""
+    return getattr(handler, LOG_BRIDGE_MARKER, False) or type(handler).__name__ == LOG_BRIDGE_CLASS_NAME
+
+
 class ByobDemistoLogHandler(logging.Handler):
     """Forward byob_core's stdlib logging into the Cortex server log.
 
     With ``detailed`` set, DEBUG records are written with demisto.info, so they
     appear in the server log without changing the server's log level.
+
+    XSIAM can run several commands in one Python process, one after another.
+    Loggers are process-wide, so this handler can outlive the run that created
+    it, after that run's globals are gone. It therefore keeps everything it
+    needs on the instance and never reads module globals in emit(). Any error
+    while logging is swallowed: logging must never fail a command or a sync.
     """
 
     def __init__(self, detailed: bool = False):
         super().__init__()
         self.detailed = detailed
+        setattr(self, LOG_BRIDGE_MARKER, True)
+        self._server_log = demisto
+        self._error_level = logging.ERROR
+        self._info_level = logging.INFO
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def emit(self, record) -> None:
         try:
-            msg = self.format(record)
-        except Exception:  # pragma: no cover - formatting must never kill a sync
-            msg = record.getMessage()
-        if record.levelno >= logging.ERROR:
-            demisto.error(msg)
-        elif record.levelno >= logging.INFO or self.detailed:
-            demisto.info(msg)
-        else:
-            demisto.debug(msg)
+            try:
+                msg = self.format(record)
+            except Exception:
+                msg = record.getMessage()
+            if record.levelno >= self._error_level:
+                self._server_log.error(msg)
+            elif record.levelno >= self._info_level or self.detailed:
+                self._server_log.info(msg)
+            else:
+                self._server_log.debug(msg)
+        except Exception:  # noqa: S110 - a broken log line must never break the integration
+            pass
 
 
 def install_log_bridge(detailed: bool = False) -> None:
-    """Attach the Cortex log handler to the byob_core logger tree. Safe to call repeatedly."""
+    """Attach a fresh Cortex log handler to the byob_core logger tree, replacing any from earlier runs."""
     root = logging.getLogger("byob_core")
-    handler = next((h for h in root.handlers if isinstance(h, ByobDemistoLogHandler)), None)
-    if handler is None:
-        handler = ByobDemistoLogHandler()
-        handler.setFormatter(logging.Formatter(f"{INTEGRATION_NAME} [%(name)s] %(levelname)s: %(message)s"))
-        root.addHandler(handler)
-    handler.detailed = detailed
+    # Also matches handlers from earlier builds, which had no marker and fail with NameError once
+    # the run that created them is gone.
+    for old in [h for h in root.handlers if _is_log_bridge(h)]:
+        root.removeHandler(old)
+    handler = ByobDemistoLogHandler(detailed=detailed)
+    handler.setFormatter(logging.Formatter(f"{INTEGRATION_NAME} [%(name)s] %(levelname)s: %(message)s"))
+    root.addHandler(handler)
     root.setLevel(logging.DEBUG if detailed else logging.INFO)
     # Do not also emit through the root logger (CSP's debug-mode handler would duplicate lines).
     root.propagate = False

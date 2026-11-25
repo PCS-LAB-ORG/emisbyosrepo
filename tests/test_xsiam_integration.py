@@ -787,6 +787,84 @@ def test_detailed_logging_writes_debug_lines_at_info_level(integration):
     DEMISTO.info.assert_not_called()
 
 
+def test_log_bridge_replaces_handlers_left_by_an_earlier_run(integration):
+    """Reproduces the 'name logging is not defined' failure from a reused XSIAM container.
+
+    A handler from an earlier run of the script is still attached to the process-wide logger,
+    but that run's globals are gone, so its emit() raises NameError.
+    """
+    import logging
+
+    class StaleHandler(logging.Handler):
+        def emit(self, record):
+            raise NameError("name 'logging' is not defined")
+
+    stale = StaleHandler()
+    setattr(stale, integration.LOG_BRIDGE_MARKER, True)
+    root = logging.getLogger("byob_core")
+    root.addHandler(stale)
+    try:
+        integration.install_log_bridge(detailed=True)
+        assert stale not in root.handlers
+        assert sum(getattr(h, integration.LOG_BRIDGE_MARKER, False) for h in root.handlers) == 1
+        logging.getLogger("byob_core.xsiam").debug("works after a reused container")  # must not raise
+        assert "works after a reused container" in DEMISTO.info.call_args.args[0]
+    finally:
+        root.removeHandler(stale)
+        integration.install_log_bridge()
+
+
+def test_log_bridge_removes_unmarked_handlers_from_an_older_build(integration):
+    """The previous build's handler had no marker attribute; it must still be removed."""
+    import logging
+
+    class ByobDemistoLogHandler(logging.Handler):  # same class name as the old build, no marker
+        def emit(self, record):
+            raise NameError("name 'logging' is not defined")
+
+    old_build = ByobDemistoLogHandler()
+    unrelated = logging.NullHandler()
+    root = logging.getLogger("byob_core")
+    root.addHandler(old_build)
+    root.addHandler(unrelated)
+    try:
+        integration.install_log_bridge(detailed=True)
+        assert old_build not in root.handlers
+        assert unrelated in root.handlers  # handlers that aren't ours are left alone
+        logging.getLogger("byob_core.xsiam").debug("old build gone")  # must not raise
+    finally:
+        root.removeHandler(old_build)
+        root.removeHandler(unrelated)
+        integration.install_log_bridge()
+
+
+def test_log_handler_never_raises(integration):
+    import logging
+
+    handler = integration.ByobDemistoLogHandler()
+    handler._server_log = MagicMock(info=MagicMock(side_effect=RuntimeError("server log unavailable")))
+    handler.emit(logging.LogRecord("byob_core.x", logging.INFO, __file__, 1, "msg", None, None))  # must not raise
+
+
+def test_log_handler_does_not_need_module_globals_after_creation(integration):
+    """emit() must work even if the module namespace that created the handler has been cleared."""
+    import logging
+
+    handler = integration.ByobDemistoLogHandler(detailed=True)
+    server_log = MagicMock()
+    handler._server_log = server_log
+    saved = dict(integration.__dict__)
+    try:
+        for name in ("logging", "demisto"):
+            integration.__dict__.pop(name, None)
+        handler.emit(logging.LogRecord("byob_core.x", logging.ERROR, __file__, 1, "boom", None, None))
+        handler.emit(logging.LogRecord("byob_core.x", logging.DEBUG, __file__, 1, "detail", None, None))
+    finally:
+        integration.__dict__.update(saved)
+    server_log.error.assert_called_once()
+    server_log.info.assert_called_once()
+
+
 def test_detailed_logging_param_is_parsed(integration):
     assert integration.parse_settings(_params()).detailed_logging is False
     assert integration.parse_settings(_params(detailed_logging="true")).detailed_logging is True
