@@ -448,6 +448,65 @@ def test_run_sync_submits_normalized_batches(integration):
     json.dumps(summary)  # must be storable in the integration context
 
 
+def test_run_sync_breaks_assets_down_by_type(integration):
+    """Counts come from what is sent to Cortex, grouped on the resource_type: tag."""
+    settings = integration.parse_settings(_params())
+    summary = integration.run_sync(settings, client=_FakeAzure([_rows()]), dry_run=True)
+    assert summary["assets_by_type"] == [
+        {"resource_type": "app_service", "assets": 1, "vulnerabilities": 1},
+        {"resource_type": "virtual_machine", "assets": 1, "vulnerabilities": 2},
+    ]
+    assert sum(r["assets"] for r in summary["assets_by_type"]) == summary["assets"]
+    assert sum(r["vulnerabilities"] for r in summary["assets_by_type"]) == summary["vulnerabilities"]
+    json.dumps(summary)  # must be storable in the integration context
+
+
+def test_assets_by_type_sorted_by_asset_count_then_name(integration):
+    def asset(rtype, n_vulns):
+        return {"origin_tags": [f"resource_type:{rtype}"], "vulnerabilities": [{}] * n_vulns}
+    batches = [{"assets": [asset("vm_scale_set", 1), asset("k8s_container", 3)]},
+               {"assets": [asset("k8s_container", 2), asset("app_service", 5)]}]
+    assert integration._assets_by_type(batches) == [
+        {"resource_type": "k8s_container", "assets": 2, "vulnerabilities": 5},
+        {"resource_type": "app_service", "assets": 1, "vulnerabilities": 5},
+        {"resource_type": "vm_scale_set", "assets": 1, "vulnerabilities": 1},
+    ]
+
+
+def test_assets_without_a_type_tag_are_counted_as_unknown(integration):
+    batches = [{"assets": [{"origin_tags": ["cloud:azure"], "vulnerabilities": [{}]}]}]
+    assert integration._assets_by_type(batches) == [
+        {"resource_type": "unknown", "assets": 1, "vulnerabilities": 1},
+    ]
+
+
+def test_summary_markdown_shows_type_breakdown_with_total(integration):
+    summary = {
+        "status": "success", "assets": 3, "vulnerabilities": 7,
+        "assets_by_type": [
+            {"resource_type": "k8s_container", "assets": 2, "vulnerabilities": 5},
+            {"resource_type": "virtual_machine", "assets": 1, "vulnerabilities": 2},
+        ],
+    }
+    md = integration.build_summary_markdown(summary)
+    assert "Assets by type" in md
+    assert "k8s_container" in md and "virtual_machine" in md
+    assert '{"resource_type": "Total", "assets": 3, "vulnerabilities": 7}' in md
+
+
+def test_summary_markdown_without_breakdown_still_renders(integration):
+    """Summaries stored by an older version have no assets_by_type."""
+    md = integration.build_summary_markdown({"status": "success", "assets": 1})
+    assert "Assets by type" not in md
+
+
+def test_run_sync_logs_type_breakdown(integration, caplog):
+    with caplog.at_level("INFO", logger="byob_core"):
+        integration.run_sync(integration.parse_settings(_params()), client=_FakeAzure([_rows()]), dry_run=True)
+    assert "Assets by type" in caplog.text
+    assert "virtual_machine" in caplog.text and "app_service" in caplog.text
+
+
 def test_run_sync_pushes_through_push_batches_by_default(integration, monkeypatch):
     calls = []
     monkeypatch.setattr(integration, "push_batches", lambda batches, creds: calls.append(batches) or [])

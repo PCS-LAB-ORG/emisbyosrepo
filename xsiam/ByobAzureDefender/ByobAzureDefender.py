@@ -604,6 +604,28 @@ def push_batches(batches: list[dict], creds: ByobCredentials, session=None) -> l
     return jobs
 
 
+_RESOURCE_TYPE_TAG = "resource_type:"
+
+
+def _assets_by_type(batches: list[dict]) -> list[dict]:
+    """Asset and vulnerability counts per resource_type: tag, over what is sent to Cortex.
+
+    Sorted by asset count (largest first), then type name, so the table is stable.
+    """
+    counts: dict[str, list[int]] = {}
+    for batch in batches:
+        for asset in batch.get("assets", []):
+            rtype = next((t[len(_RESOURCE_TYPE_TAG):] for t in asset.get("origin_tags", [])
+                          if t.startswith(_RESOURCE_TYPE_TAG)), "") or "unknown"
+            row = counts.setdefault(rtype, [0, 0])
+            row[0] += 1
+            row[1] += len(asset.get("vulnerabilities", []))
+    return [
+        {"resource_type": rtype, "assets": n_assets, "vulnerabilities": n_vulns}
+        for rtype, (n_assets, n_vulns) in sorted(counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    ]
+
+
 def run_sync(settings: ByobSettings, client: AzureRestClient | None = None, dry_run: bool = False, submit=None) -> dict:
     """Collect -> normalize -> (unless dry_run) push. Returns a JSON-serialisable summary."""
     started = time.time()
@@ -624,8 +646,14 @@ def run_sync(settings: ByobSettings, client: AzureRestClient | None = None, dry_
         "assets": sum(len(b["assets"]) for b in batches),
         "vulnerabilities": sum(len(a["vulnerabilities"]) for b in batches for a in b["assets"]),
         "batches": len(batches),
+        "assets_by_type": _assets_by_type(batches),
         "jobs": [],
     }
+    if summary["assets_by_type"]:
+        BYOB_LOG.info("Assets by type: %s (total %d asset(s), %d vulnerability(ies))",
+                      ", ".join(f"{r['resource_type']}={r['assets']} asset(s)/{r['vulnerabilities']} vuln(s)"
+                                for r in summary["assets_by_type"]),
+                      summary["assets"], summary["vulnerabilities"])
     if batches and not dry_run:
         summary["jobs"] = (submit or push_batches)(batches, settings.cortex)
     elif dry_run:
@@ -765,6 +793,14 @@ def build_summary_markdown(summary: dict) -> str:
     headers = ["status", "findings", "assets", "vulnerabilities", "batches", "started_at", "finished_at",
                "duration_seconds"]
     md = tableToMarkdown(title, {h: summary.get(h) for h in headers}, headers=headers)
+    by_type = summary.get("assets_by_type")
+    if by_type:
+        rows = list(by_type) + [{
+            "resource_type": "Total",
+            "assets": sum(r.get("assets", 0) for r in by_type),
+            "vulnerabilities": sum(r.get("vulnerabilities", 0) for r in by_type),
+        }]
+        md += "\n" + tableToMarkdown("Assets by type", rows, headers=["resource_type", "assets", "vulnerabilities"])
     if summary.get("jobs"):
         md += "\n" + tableToMarkdown("Cortex BYOS jobs", summary["jobs"],
                                      headers=["job_id", "status", "assets", "vulnerabilities"])

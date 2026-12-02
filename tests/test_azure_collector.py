@@ -55,6 +55,7 @@ def _row(
     metadata_severity="High",
     description="Update libc-bin to a later version to mitigate known vulnerabilities",
     detected_versions='["2.31-0ubuntu9.18"]',
+    resource_additional_data=None,
 ):
     if cves_details is None:
         cves_details = _cves(("CVE-2025-15281", "Medium", ""))
@@ -74,7 +75,7 @@ def _row(
         additional["CvesDetails"] = cves_details
     if software is not None:
         additional["SoftwareName"] = software
-    return {
+    row = {
         "id": f"{resource_id}/providers/Microsoft.Security/assessments/{assessment_guid}",
         "name": assessment_guid,
         "properties": {
@@ -93,6 +94,65 @@ def _row(
             "status": status,
         },
     }
+    if resource_additional_data is not None:
+        # Resource Graph returns this as a JSON-encoded *string*, like CvesDetails.
+        row["properties"]["resourceAdditionalData"] = (
+            resource_additional_data if isinstance(resource_additional_data, str)
+            else json.dumps(resource_additional_data)
+        )
+    return row
+
+
+# A real K8s-container asset from MDVM (Resource Graph, Dec 2026): 325 chars,
+# which Cortex BYOS rejects (origin_asset_id is capped at 256).
+K8S_SUB = "4a48a48d-7fdf-43fb-9099-a41996677f15"
+K8S_CLUSTER_ARM = (
+    f"/subscriptions/{K8S_SUB}/resourcegroups/rg-bberard-lab-eastus-01"
+    "/providers/microsoft.containerservice/managedclusters/aks-bberard-elf-test-01"
+)
+
+
+def _k8s_entity_id(ns, kind, pod, container, cluster_arm=K8S_CLUSTER_ARM):
+    return (
+        f"{cluster_arm}/securityentitydata/namespace-{ns}-toplevelworkloadkind-{kind}"
+        f"-pod-{pod}-container-{container}"
+    )
+
+
+def _k8s_row(
+    namespace="kube-system",
+    controller_kind="DaemonSet",
+    controller="microsoft-defender-collector-ds",
+    container="microsoft-defender-low-level-collector",
+    cluster_arm=K8S_CLUSTER_ARM,
+    cluster_name="aks-bberard-ELF-test-01",
+    image="mcr.microsoft.com/azuredefender/stable/low-level-collector@sha256:3498e12d",
+    assessment_guid="2dfd0218-23eb-7e68-73c3-3057bde27b59",
+    **overrides,
+):
+    entity = _k8s_entity_id(namespace, controller_kind.lower(), controller, container, cluster_arm)
+    rad = {
+        "ResourceAdditionalDataType": "KubernetesContainer",
+        "ContainerName": container,
+        "ContainerEntityId": entity,
+        "Namespace": namespace,
+        "ControllerKind": controller_kind,
+        "ControllerName": controller,
+        "PodName": controller,
+        "ImageDetails": {"ResourceAdditionalDataType": "ContainerImage",
+                         "ImageUri": image, "Tags": ["2.0.264"]},
+        "ClusterDetails": {"ResourceAdditionalDataType": "KubernetesCluster",
+                           "ClusterKind": "AKS", "ClusterName": cluster_name,
+                           "ClusterResourceId": entity},
+    }
+    return _row(
+        resource_id=entity,
+        resource_name=container,
+        resource_type="K8s-container",
+        assessment_guid=assessment_guid,
+        resource_additional_data=rad,
+        **overrides,
+    )
 
 
 def _run(rows, mode="scheduled", resource_id=None, monkeypatch=None):
@@ -169,6 +229,136 @@ def test_assessments_on_same_resource_share_one_asset_id():
     findings, _ = _run(rows)
     assert len({f.asset_id for f in findings}) == 1
     assert findings[0].asset_id == VM_RESOURCE_ID
+
+
+# --- asset_id length (Cortex BYOS caps origin_asset_id at 256 chars) --------
+
+def test_live_k8s_resource_id_exceeds_the_cortex_limit():
+    """Guard the fixture: the raw MDVM id really is too long for Cortex."""
+    assert len(_k8s_entity_id("kube-system", "daemonset", "microsoft-defender-collector-ds",
+                              "microsoft-defender-low-level-collector")) > 256
+
+
+def test_k8s_container_asset_id_is_compact_workload_path():
+    """K8s containers use sub/rg/cluster/namespace/kind/controller/container."""
+    findings, _ = _run([_k8s_row()])
+    assert findings[0].asset_id == (
+        f"{K8S_SUB}/rg-bberard-lab-eastus-01/aks-bberard-elf-test-01"
+        "/kube-system/daemonset/microsoft-defender-collector-ds"
+        "/microsoft-defender-low-level-collector"
+    )
+    assert len(findings[0].asset_id) <= 256
+
+
+def test_k8s_container_asset_id_is_case_insensitive():
+    """Azure ids are case-insensitive and Defender is inconsistent about case,
+    so the same container must not split into two assets on a case change."""
+    upper_arm = K8S_CLUSTER_ARM.replace("rg-bberard-lab-eastus-01", "RG-BBERARD-LAB-EASTUS-01")
+    mixed, _ = _run([_k8s_row(cluster_arm=upper_arm, controller_kind="DAEMONSET")])
+    lower, _ = _run([_k8s_row()])
+    assert mixed[0].asset_id == lower[0].asset_id
+    assert mixed[0].asset_id == mixed[0].asset_id.lower()
+
+
+def test_k8s_assessments_on_same_container_share_one_asset_id():
+    rows = [_k8s_row(assessment_guid="aaaa", software="openssl"),
+            _k8s_row(assessment_guid="bbbb", software="zlib")]
+    findings, _ = _run(rows)
+    assert len({f.asset_id for f in findings}) == 1
+
+
+def test_k8s_containers_in_one_pod_stay_distinct():
+    rows = [_k8s_row(container="app"), _k8s_row(container="sidecar")]
+    findings, _ = _run(rows)
+    assert len({f.asset_id for f in findings}) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"namespace": "other-ns"},
+    {"controller_kind": "Deployment"},
+    {"controller": "other-controller"},
+    {"cluster_arm": K8S_CLUSTER_ARM.replace("aks-bberard-elf-test-01", "aks-other")},
+    {"cluster_arm": K8S_CLUSTER_ARM.replace("rg-bberard-lab-eastus-01", "rg-other")},
+    {"cluster_arm": K8S_CLUSTER_ARM.replace(K8S_SUB, "99999999-0000-0000-0000-000000000000")},
+])
+def test_k8s_asset_id_changes_when_any_identity_part_changes(change):
+    base, _ = _run([_k8s_row()])
+    other, _ = _run([_k8s_row(**change)])
+    assert base[0].asset_id != other[0].asset_id
+
+
+def test_k8s_without_additional_data_falls_back_to_resource_id():
+    """Missing workload details: keep the old id rather than guess."""
+    entity = _k8s_entity_id("ns", "deployment", "web", "nginx")
+    row = _row(resource_id=entity, resource_name="nginx", resource_type="K8s-container")
+    findings, _ = _run([row])
+    assert findings[0].asset_id == entity
+
+
+def test_k8s_accepts_already_decoded_additional_data():
+    row = _k8s_row()
+    row["properties"]["resourceAdditionalData"] = json.loads(row["properties"]["resourceAdditionalData"])
+    findings, _ = _run([row])
+    assert findings[0].asset_id.endswith("/microsoft-defender-low-level-collector")
+
+
+def test_overlong_asset_id_is_capped_at_256_with_a_hash():
+    """Whatever the source, an id over 256 is cut and suffixed with a stable hash."""
+    findings, _ = _run([_k8s_row(namespace="n" * 120, controller="c" * 120, container="x" * 60)])
+    asset_id = findings[0].asset_id
+    assert len(asset_id) == 256
+    assert "#" in asset_id
+    again, _ = _run([_k8s_row(namespace="n" * 120, controller="c" * 120, container="x" * 60)])
+    assert again[0].asset_id == asset_id, "capped id must be deterministic"
+
+
+def test_capped_ids_that_differ_only_at_the_end_stay_unique():
+    a, _ = _run([_k8s_row(namespace="n" * 120, controller="c" * 120, container="x" * 60 + "a")])
+    b, _ = _run([_k8s_row(namespace="n" * 120, controller="c" * 120, container="x" * 60 + "b")])
+    assert len(a[0].asset_id) == len(b[0].asset_id) == 256
+    assert a[0].asset_id != b[0].asset_id
+
+
+def test_overlong_non_k8s_resource_id_is_also_capped():
+    long_id = "/subscriptions/sub-1/resourceGroups/rg/providers/Microsoft.Foo/bars/" + "z" * 300
+    findings, _ = _run([_row(resource_id=long_id, resource_type="Microsoft.Foo/bars")])
+    assert len(findings[0].asset_id) == 256
+
+
+def test_full_resource_id_is_kept_in_a_tag_when_it_fits():
+    findings, _ = _run([_row()])
+    assert f"azure_resource_id:{VM_RESOURCE_ID}" in findings[0].tags
+
+
+def test_no_tag_exceeds_256_chars():
+    """The 325-char K8s id must not sneak back in through a tag."""
+    findings, _ = _run([_k8s_row()])
+    assert all(len(t) <= 256 for t in findings[0].tags), [t for t in findings[0].tags if len(t) > 256]
+
+
+def test_k8s_cluster_id_tag_lets_the_full_id_be_rebuilt():
+    """Cluster ARM id + workload tags are enough to reconstruct Microsoft's id."""
+    findings, _ = _run([_k8s_row()])
+    assert f"k8s_cluster_id:{K8S_CLUSTER_ARM}" in findings[0].tags
+
+
+def test_k8s_workload_tags():
+    findings, _ = _run([_k8s_row()])
+    tags = findings[0].tags
+    assert "k8s_cluster:aks-bberard-elf-test-01" in tags
+    assert "k8s_namespace:kube-system" in tags
+    assert "k8s_controller:daemonset/microsoft-defender-collector-ds" in tags
+    assert "k8s_container:microsoft-defender-low-level-collector" in tags
+    assert any(t.startswith("container_image:mcr.microsoft.com/") for t in tags)
+
+
+def test_k8s_asset_survives_normalization_under_256():
+    findings, _ = _run([_k8s_row()])
+    from byob_core.normalizer import normalize
+    batches = normalize(findings, "azure_defender", clamp_old_findings=True)
+    asset = batches[0]["assets"][0]
+    assert len(asset["origin_asset_id"]) <= 256
+    assert asset["origin_asset_id"] == findings[0].asset_id
 
 
 def test_asset_name_comes_from_resource_details():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -87,6 +88,93 @@ def _resource_type_tag(resource_type: str) -> str:
     # Unmapped type: derive a readable slug from the last path segment so the
     # finding is still filterable (e.g. Microsoft.Sql/servers -> servers).
     return re.sub(r"[^a-z0-9]+", "_", key.split("/")[-1]).strip("_") or "unknown"
+
+# Cortex BYOS rejects an origin_asset_id longer than 256 characters. Tags are
+# held to the same cap so a long id cannot slip back in through origin_tags.
+MAX_ASSET_ID_LEN = 256
+MAX_TAG_LEN = 256
+# Suffix appended when a value must be cut: "#" + 64 hex chars of SHA-256.
+_HASH_HEX_LEN = 64
+
+# Everything up to and including .../managedclusters/{name} in a K8s entity id.
+_CLUSTER_ARM_RE = re.compile(r"^(.*?/managedclusters/[^/]+)", re.IGNORECASE)
+
+
+def _cap(value: str, limit: int) -> str:
+    """Return *value* unchanged if it fits, else a deterministic, unique cut.
+
+    The cut keeps a readable prefix and appends ``#`` plus the SHA-256 of the
+    *whole* value, so two long values that differ only past the cut still map to
+    different results, and the same input always maps to the same output.
+    """
+    if len(value) <= limit:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:_HASH_HEX_LEN]
+    return f"{value[:limit - _HASH_HEX_LEN - 1]}#{digest}"
+
+
+def _resource_additional_data(props: dict) -> dict:
+    """Decode properties.resourceAdditionalData, a JSON string in Resource Graph."""
+    blob = props.get("resourceAdditionalData")
+    if isinstance(blob, dict):          # already decoded by the SDK
+        return blob
+    if not blob:
+        return {}
+    try:
+        parsed = json.loads(blob)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _k8s_identity(resource_id: str, rad: dict, row: dict) -> dict[str, str] | None:
+    """The parts that identify one K8s container, or None if any is missing.
+
+    Defender's own id for a container (``.../managedclusters/{cluster}/
+    securityentitydata/namespace-{ns}-toplevelworkloadkind-{kind}-pod-{pod}-
+    container-{container}``) runs past 300 characters. The same identity is
+    available as discrete fields in resourceAdditionalData; against live data
+    sub/rg/cluster/namespace/kind/controller/container is one-to-one with the
+    full id. PodName is not used: for workload-level entities it always equals
+    ControllerName.
+    """
+    if (rad.get("ResourceAdditionalDataType") or "") != "KubernetesContainer":
+        return None
+    arm = _parse_arm_id(resource_id)
+    cluster_details = rad.get("ClusterDetails") or {}
+    parts = {
+        "sub": arm.get("sub") or str(row.get("subscriptionId") or ""),
+        "rg": arm.get("rg") or str(row.get("resourceGroup") or ""),
+        "cluster": (arm.get("rname") if (arm.get("rtype") or "").lower() == "managedclusters" else "")
+                   or str(cluster_details.get("ClusterName") or ""),
+        "namespace": str(rad.get("Namespace") or ""),
+        "kind": str(rad.get("ControllerKind") or ""),
+        "controller": str(rad.get("ControllerName") or ""),
+        "container": str(rad.get("ContainerName") or ""),
+    }
+    if not all(parts.values()):
+        return None
+    # Azure ids are case-insensitive and Defender is inconsistent about case.
+    return {k: v.strip().lower() for k, v in parts.items()}
+
+
+def _k8s_tags(resource_id: str, ident: dict[str, str], rad: dict) -> list[str]:
+    tags = [
+        f"k8s_cluster:{ident['cluster']}",
+        f"k8s_namespace:{ident['namespace']}",
+        f"k8s_controller:{ident['kind']}/{ident['controller']}",
+        f"k8s_container:{ident['container']}",
+    ]
+    m = _CLUSTER_ARM_RE.match(resource_id)
+    if m:
+        # With the workload tags above this rebuilds Defender's full id, which
+        # itself is too long to carry in a tag.
+        tags.append(f"k8s_cluster_id:{m.group(1)}")
+    image = str((rad.get("ImageDetails") or {}).get("ImageUri") or "")
+    if image:
+        tags.append(f"container_image:{image}")
+    return tags
+
 
 # Matches: /subscriptions/{sub}/resourceGroups/{rg}/providers/{ns}/{type}/{name}/...
 _ARM_RE = re.compile(
@@ -370,22 +458,35 @@ def _parse(row: dict) -> list[RawFinding]:
     if not cves:
         return []
 
-    # asset_id must identify the *resource*, not the per-package assessment.
+    # The asset must identify the *resource*, not the per-package assessment.
     # row["id"] is the assessment ARM id and is unique per software package, so
     # using it fragmented one VM into hundreds of single-vuln Cortex assets.
-    asset_id = (
+    resource_id = (
         details.get("NativeResourceId")
         or details.get("ResourceId")
         or details.get("Id")
         or row.get("id", "")
     )
-    if not asset_id:
+    if not resource_id:
         return []
 
-    arm = _parse_arm_id(asset_id)
+    arm = _parse_arm_id(resource_id)
     resource_type = str(details.get("ResourceType") or "")
     software = str(additional.get("SoftwareName") or "")
-    asset_name = details.get("ResourceName") or arm.get("rname", "") or asset_id
+    asset_name = details.get("ResourceName") or arm.get("rname", "") or resource_id
+
+    # K8s containers: Defender's id is 300+ chars, past Cortex's 256 limit, so
+    # key them on the compact workload path instead. Every other resource type
+    # keeps its ARM id (all well under 256 in practice).
+    rad = _resource_additional_data(props)
+    k8s = _k8s_identity(resource_id, rad, row)
+    if k8s:
+        asset_id = "/".join(k8s[k] for k in
+                            ("sub", "rg", "cluster", "namespace", "kind", "controller", "container"))
+    else:
+        asset_id = resource_id
+    # Safety net for any source: never hand Cortex an id it will reject.
+    asset_id = _cap(asset_id, MAX_ASSET_ID_LEN)
 
     tags: list[str] = [
         "cloud:azure",
@@ -404,6 +505,14 @@ def _parse(row: dict) -> list[RawFinding]:
     package_type = additional.get("PackageType")
     if package_type:
         tags.append(f"package_type:{package_type}")
+    # Keep Microsoft's own id searchable in Cortex whenever it fits in a tag;
+    # for K8s it does not, and k8s_cluster_id + workload tags rebuild it.
+    resource_id_tag = f"azure_resource_id:{resource_id}"
+    if len(resource_id_tag) <= MAX_TAG_LEN:
+        tags.append(resource_id_tag)
+    if k8s:
+        tags.extend(_k8s_tags(resource_id, k8s, rad))
+    tags = [_cap(t, MAX_TAG_LEN) for t in tags]
 
     last_seen_ms = _parse_timestamp(status)
     if last_seen_ms is None:
